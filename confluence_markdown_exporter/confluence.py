@@ -347,7 +347,18 @@ class Page(BaseModel):
 
     @property
     def markdown(self) -> str:
-        return self.Converter(self).markdown
+        converter = self.Converter(self)
+        md_body = converter.convert(self.html)
+        
+        match converter_settings.markdown_style:
+            case "GFM":
+                return f"{converter.front_matter}\n{converter.breadcrumbs}\n{md_body}\n"
+            case "Obsidian":
+                return f"{converter.front_matter}\n{md_body}\n"
+            case _:
+                msg = f"Invalid markdown style: {converter_settings.markdown_style}"
+                raise ValueError(msg)
+        return None
 
     def export(self, export_path: StrPath) -> None:
         if DEBUG:
@@ -551,7 +562,8 @@ class Page(BaseModel):
 
             alert_type = alert_type_map.get(str(el["data-macro-name"]), "NOTE")
 
-            blockquote = super().convert_blockquote(el, text, parent_tags)
+            safe_parent_tags = parent_tags if isinstance(parent_tags, list) else []
+            blockquote = super().convert_blockquote(el, text, safe_parent_tags)
             return f"\n> [!{alert_type}]{blockquote}"
 
         def convert_div(self, el: BeautifulSoup, text: str, parent_tags: list[str]) -> str:  # noqa: PLR0911
@@ -574,7 +586,9 @@ class Page(BaseModel):
             if "columnLayout" in str(el.get("class", "")):
                 return self.convert_column_layout(el, text, parent_tags)
 
-            return super().convert_div(el, text, parent_tags)
+            # Since MarkdownConverter doesn't have a convert_div method,
+            # we implement a basic conversion that just returns the text
+            return text
 
         def convert_span(self, el: BeautifulSoup, text: str, parent_tags: list[str]) -> str:
             if el.has_attr("data-macro-name"):
@@ -589,7 +603,9 @@ class Page(BaseModel):
             cells = el.find_all("div", {"class": "cell"})
 
             if len(cells) < 2:  # noqa: PLR2004
-                return super().convert_div(el, text, parent_tags)
+                # Since MarkdownConverter doesn't have a convert_div method,
+                # we implement a basic conversion that just returns the text
+                return text
 
             html = f"<table><tr>{''.join([f'<td>{cell!s}</td>' for cell in cells])}</tr></table>"
 
@@ -628,7 +644,8 @@ class Page(BaseModel):
         def convert_hidden_content(
             self, el: BeautifulSoup, text: str, parent_tags: list[str]
         ) -> str:
-            content = super().convert_p(el, text, parent_tags)
+            safe_parent_tags = parent_tags if isinstance(parent_tags, list) else []
+            content = super().convert_p(el, text, safe_parent_tags)
             return f"\n<!--{content}-->\n"
 
         def convert_jira_issue(self, el: BeautifulSoup, text: str, parent_tags: list[str]) -> str:
@@ -688,17 +705,29 @@ class Page(BaseModel):
                 # Handle heading links
                 return f"[{text}](#{sanitize_key(text, '-')})"
 
-            return super().convert_a(el, text, parent_tags)
+            safe_parent_tags = parent_tags if isinstance(parent_tags, list) else []
+            return super().convert_a(el, text, safe_parent_tags)
 
-        def convert_page_link(self, page_id: int) -> str:
+        def convert_page_link(self, page_id: int | str) -> str:
+            """Convert a link to another Confluence page to proper markdown.
+
+            Args:
+                page_id: The id of the page to link to.
+
+            Returns:
+                A markdown link to the page.
+            """
             if not page_id:
                 msg = "Page link does not have valid page_id."
                 raise ValueError(msg)
 
-            page = Page.from_id(page_id)
-            relpath = os.path.relpath(page.export_path.filepath, self.page.export_path.dirpath)
-
-            return f"[{page.title}]({relpath.replace(' ', '%20')})"
+            try:
+                page = Page.from_id(page_id)
+                relpath = os.path.relpath(page.export_path.filepath, self.page.export_path.dirpath)
+                return f"[{page.title}]({relpath.replace(' ', '%20')})"
+            except Exception as e:
+                # Handle permission errors or other issues with linked pages
+                return f"[Page {page_id}](page-not-accessible-{page_id})"
 
         def convert_attachment_link(
             self, el: BeautifulSoup, text: str, parent_tags: list[str]
@@ -720,7 +749,8 @@ class Page(BaseModel):
             return f"{text.removesuffix('(Unlicensed)').removesuffix('(Deactivated)').strip()}"
 
         def convert_li(self, el: BeautifulSoup, text: str, parent_tags: list[str]) -> str:
-            md = super().convert_li(el, text, parent_tags)
+            safe_parent_tags = parent_tags if isinstance(parent_tags, list) else []
+            md = super().convert_li(el, text, safe_parent_tags)
             bullet = self.options["bullets"][0]
 
             # Convert Confluence task lists to GitHub task lists
@@ -735,16 +765,24 @@ class Page(BaseModel):
             if not file_id:
                 return ""
 
-            attachment = self.page.get_attachment_by_file_id(str(file_id))
-            relpath = os.path.relpath(
-                attachment.export_path.filepath, self.page.export_path.dirpath
-            )
-            el["src"] = relpath.replace(" ", "%20")
-            if "_inline" in parent_tags:
+            try:
+                attachment = self.page.get_attachment_by_file_id(str(file_id))
+                relpath = os.path.relpath(
+                    attachment.export_path.filepath, self.page.export_path.dirpath
+                )
+                el["src"] = relpath.replace(" ", "%20")
+            except StopIteration:
+                # If attachment is not found on this page (reference to another page's attachment)
+                alt_text = el.get("alt", "")
+                if alt_text:
+                    return f"![{alt_text}](not-found-attachment)"
+                return "![Image not found](not-found-attachment)"
+            
+            if isinstance(parent_tags, list) and "_inline" in parent_tags:
                 parent_tags.remove("_inline")  # Always show images.
-            return super().convert_img(el, text, parent_tags)
-            # REPORT Wiki style image link has alignment issues
-            # return f"![[{attachment.export_path.filepath}]]"
+            
+            safe_parent_tags = parent_tags if isinstance(parent_tags, list) else []
+            return super().convert_img(el, text, safe_parent_tags)
 
         def convert_drawio(self, el: BeautifulSoup, text: str, parent_tags: list[str]) -> str:
             if match := re.search(r"\|diagramName=(.+?)\|", str(el)):
@@ -773,7 +811,8 @@ class Page(BaseModel):
             if el.has_attr("class") and "metadata-summary-macro" in el["class"]:
                 return self.convert_page_properties_report(el, text, parent_tags)
 
-            return super().convert_table(el, text, parent_tags)
+            safe_parent_tags = parent_tags if isinstance(parent_tags, list) else []
+            return super().convert_table(el, text, safe_parent_tags)
 
         def convert_page_properties_report(
             self, el: BeautifulSoup, text: str, parent_tags: list[str]
@@ -793,7 +832,9 @@ class Page(BaseModel):
             table = soup.find("table", {"data-cql": data_cql})
             if not table:
                 return ""
-            return super().convert_table(table, "", parent_tags)  # type: ignore -
+            
+            safe_parent_tags = parent_tags if isinstance(parent_tags, list) else []
+            return super().convert_table(table, "", safe_parent_tags)  # type: ignore -
 
 
 def export_page(page_id: int, output_path: StrPath) -> None:
