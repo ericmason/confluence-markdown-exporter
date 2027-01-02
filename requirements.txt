@@ -1,5 +1,5 @@
 atlassian-python-api
-markdownify
+markdownify>=1.2.0,<1.3
 pandas
 pydantic-settings
 pyyaml
